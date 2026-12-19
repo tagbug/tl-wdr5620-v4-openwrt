@@ -1,0 +1,29 @@
+#!/bin/sh
+
+. /lib/functions.sh
+. /lib/functions/uci-defaults.sh
+. /lib/functions/system.sh
+
+board=$(board_name)
+
+case "$board" in
+tplink,tl-wdr5620-v4|\
+tplink,tl-wdr5620-v4-16m)
+	board_config_update
+	ucidef_add_switch "switch0"
+	ucidef_add_switch_attr "switch0" "enable" "0"
+	# RTL8367S port mapping verified against stock U-Boot (LLLLW: P0..P3 LAN, P4 WAN, P7 CPU).
+	ucidef_add_switch "switch1" \
+		"0:lan:4" "1:lan:3" "2:lan:2" "3:lan:1" "4:wan" "7@eth0"
+
+	label_mac=$(mtd_get_mac_binary profile-radio 0x0)
+	if [ -n "$label_mac" ]; then
+		wan_mac=$(macaddr_add "$label_mac" 1)
+		ucidef_set_interface_macaddr "wan" "$wan_mac"
+		ucidef_set_label_macaddr "$label_mac"
+	fi
+	board_config_flush
+	;;
+esac
+
+exit 0

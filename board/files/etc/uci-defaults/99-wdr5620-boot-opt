@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+# First-boot optimizations for TP-Link TL-WDR5620 v4 (MT7620A single-core MIPS):
+# 1. Disable urngd: jitterentropy fails compliance on MT7620A and saturates the
+#    single CPU core for ~150s on every boot while Linux 6.6 CRNG already seeds.
+# 2. Comment out jitterentropy_rng in modules.d to avoid failed probe retries.
+# 3. Disable packet_steering (no-op on single-core SoC).
+
+[ -x /etc/init.d/urngd ] && /etc/init.d/urngd disable
+[ -x /etc/init.d/packet_steering ] && /etc/init.d/packet_steering disable
+[ -f /etc/modules.d/09-crypto-rng ] && sed -i 's/^jitterentropy_rng$/#jitterentropy_rng/' /etc/modules.d/09-crypto-rng
+
+exit 0
