@@ -1,0 +1,21 @@
+# Build & ImageBuilder outputs
+/dl/
+/work/
+/out/
+*.bin
+*.elf
+*.o
+*.uimage
+*.cpio
+*.dtb
+*.squashfs
+bootstub/test_host
+bootstub/test_mipsel
+bootstub/test_lzma_vectors.h
+
+# Editor & OS clutter
+__pycache__/
+*.pyc
+.DS_Store
+*.swp
+*~
