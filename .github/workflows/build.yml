@@ -1,0 +1,92 @@
+name: Build OpenWrt
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish GitHub Release with built images and manifest.json"
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Load pinned OpenWrt version
+        id: ver
+        run: |
+          source ./versions.sh
+          echo "series=${OPENWRT_SERIES}" >> "${GITHUB_OUTPUT}"
+          echo "version=${OPENWRT_VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm gcc make python3 device-tree-compiler cpio curl wget \
+            tar zstd patch binutils qemu-user-static ca-certificates \
+            "linux-headers-$(uname -r)" || sudo apt-get install -y --no-install-recommends linux-headers-generic
+
+      - name: Cache OpenWrt ImageBuilder and downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            dl
+          key: owrt-ib-${{ steps.ver.outputs.version }}-${{ hashFiles('versions.sh', 'scripts/build.sh') }}
+          restore-keys: |
+            owrt-ib-${{ steps.ver.outputs.version }}-
+
+      - name: Build bootstub and OpenWrt images
+        env:
+          UPDATE_REPO: ${{ github.repository }}
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: ./scripts/build.sh
+
+      - name: Verify built artifacts
+        run: ./scripts/verify.sh
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tl-wdr5620-v4-openwrt-${{ steps.ver.outputs.version }}-${{ github.sha }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: >-
+          startsWith(github.ref, 'refs/tags/v') ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish_release) ||
+          (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}', steps.ver.outputs.version) }}
+          name: OpenWrt ${{ steps.ver.outputs.version }} for TL-WDR5620 v4
+          make_latest: "true"
+          files: |
+            out/*.bin
+            out/SHA256SUMS
+            out/manifest.json
+          generate_release_notes: true

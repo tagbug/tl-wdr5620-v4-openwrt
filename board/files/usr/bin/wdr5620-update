@@ -1,0 +1,107 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+# Check, verify, and apply TL-WDR5620 v4 OpenWrt sysupgrade releases from GitHub.
+#
+# Usage:
+#   wdr5620-update [--repo OWNER/REPO] [--check|--download|--apply [-n]]
+
+set -eu
+
+CONF="/etc/wdr5620-update.conf"
+[ -f "$CONF" ] && . "$CONF"
+
+REPO="${UPDATE_REPO:-}"
+MODE="check"
+SYSUPGRADE_ARGS=""
+TMPDIR="/tmp/wdr5620-update"
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--repo)
+			REPO="$2"
+			shift 2
+			;;
+		--check)
+			MODE="check"
+			shift
+			;;
+		--download)
+			MODE="download"
+			shift
+			;;
+		--apply)
+			MODE="apply"
+			shift
+			;;
+		-n)
+			SYSUPGRADE_ARGS="$SYSUPGRADE_ARGS -n"
+			shift
+			;;
+		-h|--help)
+			echo "Usage: wdr5620-update [--repo OWNER/REPO] [--check|--download|--apply [-n]]"
+			exit 0
+			;;
+		*)
+			echo "Unknown option: $1" >&2
+			exit 2
+			;;
+	esac
+done
+
+if [ -z "$REPO" ]; then
+	echo "ERROR: update repo not configured (set UPDATE_REPO in $CONF or pass --repo OWNER/REPO)" >&2
+	exit 1
+fi
+
+MANIFEST_URL="https://github.com/${REPO}/releases/latest/download/manifest.json"
+mkdir -p "$TMPDIR"
+MANIFEST="${TMPDIR}/manifest.json"
+
+fetch() {
+	uclient-fetch -q -O "$2" "$1"
+}
+
+fetch "$MANIFEST_URL" "$MANIFEST"
+
+CUR_VER="$(. /etc/openwrt_release; echo "${DISTRIB_RELEASE:-unknown}")"
+CUR_REV="$(. /etc/openwrt_release; echo "${DISTRIB_REVISION:-unknown}")"
+
+NEW_VER="$(jsonfilter -i "$MANIFEST" -e '@.openwrt_version')"
+NEW_REV="$(jsonfilter -i "$MANIFEST" -e '@.openwrt_revision')"
+ASSET="$(jsonfilter -i "$MANIFEST" -e '@.sysupgrade.file')"
+EXPECT_SHA="$(jsonfilter -i "$MANIFEST" -e '@.sysupgrade.sha256')"
+TAG="$(jsonfilter -i "$MANIFEST" -e '@.release_tag')"
+
+echo "Current: ${CUR_VER} (${CUR_REV})"
+echo "Latest:  ${NEW_VER} (${NEW_REV}) [${TAG}]"
+
+if [ "$MODE" = "check" ]; then
+	if [ "$CUR_VER" = "$NEW_VER" ] && [ "$CUR_REV" = "$NEW_REV" ]; then
+		echo "Status:  up-to-date"
+	else
+		echo "Status:  update available (${ASSET})"
+	fi
+	exit 0
+fi
+
+IMG_URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET}"
+IMG_PATH="${TMPDIR}/${ASSET}"
+
+echo "Downloading ${IMG_URL} ..."
+fetch "$IMG_URL" "$IMG_PATH"
+
+GOT_SHA="$(sha256sum "$IMG_PATH" | awk '{print $1}')"
+if [ "$GOT_SHA" != "$EXPECT_SHA" ]; then
+	echo "ERROR: SHA-256 mismatch (got $GOT_SHA, expected $EXPECT_SHA)" >&2
+	rm -f "$IMG_PATH"
+	exit 1
+fi
+echo "SHA-256 verified: ${GOT_SHA}"
+
+if [ "$MODE" = "download" ]; then
+	echo "Saved to ${IMG_PATH}"
+	exit 0
+fi
+
+echo "Running: sysupgrade ${SYSUPGRADE_ARGS} ${IMG_PATH}"
+exec sysupgrade $SYSUPGRADE_ARGS "$IMG_PATH"

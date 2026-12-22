@@ -1,0 +1,45 @@
+name: Sync Upstream OpenWrt
+
+on:
+  schedule:
+    # Check daily for new OpenWrt stable point releases (security & CVE patches)
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check upstream OpenWrt release
+        id: sync
+        run: ./scripts/sync_upstream.sh --check
+
+      - name: Bump versions.sh and open PR
+        if: steps.sync.outputs.has_updates == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./scripts/sync_upstream.sh --bump
+          if git diff --quiet versions.sh; then
+            echo "No changes after bump"
+            exit 0
+          fi
+          NEW_VER="${{ steps.sync.outputs.latest_version }}"
+          BRANCH="chore/openwrt-${NEW_VER}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "${BRANCH}"
+          git add versions.sh
+          git commit -m "chore: bump OpenWrt to ${NEW_VER}"
+          git push -f origin "${BRANCH}"
+          gh pr create \
+            --title "chore: bump OpenWrt to ${NEW_VER}" \
+            --body "Automated bump from OpenWrt \`${{ steps.sync.outputs.current_version }}\` to \`${NEW_VER}\` (latest upstream release in the tracked series). Review CI build & verification results before merging." \
+            --base main \
+            --head "${BRANCH}" || true
