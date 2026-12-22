@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Packer and verifier for TP-Link TL-WDR5620 v4 OpenWrt 24.10.0 images.
+Packer and verifier for TP-Link TL-WDR5620 v4 OpenWrt images.
 
 Supports:
   - chainloader: wraps chainloader_raw.bin in 0x200 TPHEAD + LZMA (0x8000 B total, 0xFF-padded)
@@ -9,12 +9,14 @@ Supports:
   - ramdisk-uimage: LZMA uImage (IH_TYPE_RAMDISK) for ramboot initramfs cpio
   - ramboot: ramboot_stub.bin + kernel uImage + optional initrd uImage (RAM boot)
   - opt2: tphead-chainloader + kernel uImage + SquashFS (+ optional padjffs2 64k)
-  - inspect: offline validation of headers, CRCs, LZMA streams, and size bounds
+  - sysupgrade: kernel uImage + SquashFS + padjffs2 64k + fwtool metadata
+  - inspect: offline validation of headers, CRCs, LZMA streams, metadata, and size bounds
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import lzma
 import os
 import shutil
@@ -435,36 +437,72 @@ def cmd_ramboot(args: argparse.Namespace) -> None:
     )
 
 
+def _build_fw_payload(kernel_path: str, rootfs_path: str, padjffs2_bin: Optional[str], max_fw_size: int, reserve_jffs2: int) -> bytes:
+    kimg = Path(kernel_path).read_bytes()
+    parse_uimage(kimg, 0)
+    rootfs = Path(rootfs_path).read_bytes()
+
+    fw = bytearray(kimg + rootfs)
+    if padjffs2_bin:
+        with tempfile.TemporaryDirectory(prefix="wdr5620_pj_") as tmp:
+            fw_p = Path(tmp) / "fw.bin"
+            fw_p.write_bytes(bytes(fw))
+            subprocess.run([padjffs2_bin, str(fw_p), "64"], check=True)
+            fw = bytearray(fw_p.read_bytes())
+
+    limit = max_fw_size - reserve_jffs2
+    if len(fw) > limit:
+        raise ValueError(
+            f"Firmware payload {len(fw)} B exceeds limit {limit} B "
+            f"(max_fw={max_fw_size}, reserve_jffs2={reserve_jffs2})"
+        )
+    return bytes(fw)
+
+
 def cmd_opt2(args: argparse.Namespace) -> None:
     chain = bytearray(Path(args.chainloader).read_bytes())
     if len(chain) != CHAINLOADER_PART_LEN:
         raise ValueError(f"Chainloader must be 0x{CHAINLOADER_PART_LEN:x} B, got {len(chain)}")
-    kimg = Path(args.kernel).read_bytes()
-    parse_uimage(kimg, 0)
-    rootfs = Path(args.rootfs).read_bytes()
-
-    fw = bytearray(kimg + rootfs)
-    if args.padjffs2_bin:
-        with tempfile.TemporaryDirectory(prefix="wdr5620_pj_") as tmp:
-            fw_p = Path(tmp) / "fw.bin"
-            fw_p.write_bytes(bytes(fw))
-            subprocess.run([args.padjffs2_bin, str(fw_p), "64"], check=True)
-            fw = bytearray(fw_p.read_bytes())
-
-    limit = args.max_fw_size - args.reserve_jffs2
-    if len(fw) > limit:
-        raise ValueError(
-            f"Firmware payload {len(fw)} B exceeds limit {limit} B "
-            f"(max_fw={args.max_fw_size}, reserve_jffs2={args.reserve_jffs2})"
-        )
+    fw = _build_fw_payload(args.kernel, args.rootfs, args.padjffs2_bin, args.max_fw_size, args.reserve_jffs2)
 
     # Update TPHEAD +0x60/+0x64 cleanly for traceability (Option 3 ignores +0x60/+0x64)
     struct.pack_into(">II", chain, 0x60, FLASH_FIRMWARE_OFF, len(fw))
-    out = bytes(chain) + bytes(fw)
+    out = bytes(chain) + fw
     Path(args.out).write_bytes(out)
     free_jffs2 = args.max_fw_size - len(fw)
     print(
         f"Wrote opt2 {args.out}: {len(out)} B (chain=0x{len(chain):x}, fw={len(fw)} B, "
+        f"free overlay={free_jffs2} B / {free_jffs2 // 1024} KiB)"
+    )
+
+
+def cmd_sysupgrade(args: argparse.Namespace) -> None:
+    fw = _build_fw_payload(args.kernel, args.rootfs, args.padjffs2_bin, args.max_fw_size, args.reserve_jffs2)
+    out_p = Path(args.out)
+    out_p.write_bytes(fw)
+
+    if args.fwtool_bin:
+        meta = {
+            "metadata_version": "1.1",
+            "compat_version": "1.0",
+            "supported_devices": ["tplink,tl-wdr5620-v4-16m"],
+            "version": {
+                "dist": "OpenWrt",
+                "version": args.openwrt_version,
+                "revision": args.openwrt_revision,
+                "target": "ramips/mt7620",
+                "board": "tplink_tl-wdr5620-v4-16m",
+            },
+        }
+        subprocess.run(
+            [args.fwtool_bin, "-I", "-", str(out_p)],
+            input=(json.dumps(meta) + "\n").encode("utf-8"),
+            check=True,
+        )
+
+    free_jffs2 = args.max_fw_size - len(fw)
+    print(
+        f"Wrote sysupgrade {args.out}: {out_p.stat().st_size} B (fw={len(fw)} B, "
         f"free overlay={free_jffs2} B / {free_jffs2 // 1024} KiB)"
     )
 
@@ -551,6 +589,27 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         print(msg)
     elif kind == "opt2":
         inspect_tphead_and_fw(data, 0, CHAINLOADER_PART_LEN)
+    elif kind == "sysupgrade":
+        kinfo = parse_uimage(data, 0)
+        sqfs_off = int(kinfo["total_len"])
+        if data[sqfs_off : sqfs_off + 4] != b"hsqs":
+            raise ValueError(f"Expected SquashFS 'hsqs' magic at 0x{sqfs_off:x}, got {data[sqfs_off:sqfs_off+4]!r}")
+        if len(data) > 0xFD0000:
+            raise ValueError(f"Sysupgrade image size {len(data)} exceeds 16 MiB firmware partition 0xFD0000")
+        meta_info = ""
+        if args.fwtool_bin:
+            raw_meta = subprocess.check_output([args.fwtool_bin, "-i", "-", args.image])
+            meta = json.loads(raw_meta.decode("utf-8"))
+            devs = meta.get("supported_devices", [])
+            if "tplink,tl-wdr5620-v4-16m" not in devs:
+                raise ValueError(f"fwtool supported_devices missing tplink,tl-wdr5620-v4-16m: {devs}")
+            ver = meta.get("version", {})
+            meta_info = f"\n  fwtool metadata: version={ver.get('version')} rev={ver.get('revision')} supported={devs}"
+        print(
+            f"  Kernel uImage @0x000000: name='{kinfo['name']}' size={kinfo['size']} B "
+            f"load=0x{kinfo['load']:08x} ep=0x{kinfo['ep']:08x} hcrc=OK dcrc=OK\n"
+            f"  SquashFS 'hsqs' @0x{sqfs_off:06x}{meta_info}"
+        )
     else:
         raise ValueError(f"Unknown kind: {kind}")
 
@@ -579,7 +638,7 @@ def main() -> int:
     p.add_argument("--lzma-bin", default=None)
     p.add_argument("--initrd-start", type=parse_int, default=None)
     p.add_argument("--initrd-end", type=parse_int, default=None)
-    p.add_argument("--name", default="MIPS OpenWrt Linux-6.6.73")
+    p.add_argument("--name", default="MIPS OpenWrt Linux")
     p.set_defaults(func=cmd_kernel_uimage)
 
     p = sub.add_parser("ramdisk-uimage")
@@ -587,7 +646,7 @@ def main() -> int:
     p.add_argument("--load", type=parse_int, default=0x81000000)
     p.add_argument("--out", required=True)
     p.add_argument("--lzma-bin", default=None)
-    p.add_argument("--name", default="OpenWrt 24.10.0 initramfs")
+    p.add_argument("--name", default="OpenWrt initramfs")
     p.set_defaults(func=cmd_ramdisk_uimage)
 
     p = sub.add_parser("ramboot")
@@ -607,9 +666,22 @@ def main() -> int:
     p.add_argument("--reserve-jffs2", type=parse_int, default=0)
     p.set_defaults(func=cmd_opt2)
 
+    p = sub.add_parser("sysupgrade")
+    p.add_argument("--kernel", required=True)
+    p.add_argument("--rootfs", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--padjffs2-bin", default=None)
+    p.add_argument("--fwtool-bin", default=None)
+    p.add_argument("--max-fw-size", type=parse_int, default=0xFD0000)
+    p.add_argument("--reserve-jffs2", type=parse_int, default=0)
+    p.add_argument("--openwrt-version", default="unknown")
+    p.add_argument("--openwrt-revision", default="unknown")
+    p.set_defaults(func=cmd_sysupgrade)
+
     p = sub.add_parser("inspect")
-    p.add_argument("--kind", choices=["chainloader", "ramboot", "opt2"], required=True)
+    p.add_argument("--kind", choices=["chainloader", "ramboot", "opt2", "sysupgrade"], required=True)
     p.add_argument("--image", required=True)
+    p.add_argument("--fwtool-bin", default=None)
     p.set_defaults(func=cmd_inspect)
 
     args = ap.parse_args()

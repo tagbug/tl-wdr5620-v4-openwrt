@@ -12,7 +12,7 @@ rm -rf "${V_DIR}"
 mkdir -p "${V_DIR}"
 trap 'rm -rf "${V_DIR}"' EXIT
 
-echo "=== [1/6] Verify Bootstub Tests & ELF Properties ==="
+echo "=== [1/7] Verify Bootstub Tests & ELF Properties ==="
 make -C "${BOOTSTUB_DIR}" test
 for elf in ramboot_stub.elf chainloader_raw.elf; do
 	entry=$(readelf -h "${BOOTSTUB_DIR}/${elf}" | awk '/Entry point address:/ {print $4}')
@@ -27,7 +27,7 @@ for elf in ramboot_stub.elf chainloader_raw.elf; do
 	echo "  [OK] ${elf}: entry=${entry}, zero relocations"
 done
 
-echo "=== [2/6] Verify DTS -> DTB Compilation (0 warnings) & Nodes ==="
+echo "=== [2/7] Verify DTS -> DTB Compilation (0 warnings) & Nodes ==="
 for dts in mt7620a_tplink_tl-wdr5620-v4.dts mt7620a_tplink_tl-wdr5620-v4-16m.dts; do
 	pp="${V_DIR}/${dts}.pp"
 	dtb="${V_DIR}/${dts%.dts}.dtb"
@@ -49,7 +49,7 @@ for dts in mt7620a_tplink_tl-wdr5620-v4.dts mt7620a_tplink_tl-wdr5620-v4-16m.dts
 	echo "  [OK] ${dts} -> $(stat -c%s "${dtb}") B (0 dtc warnings, nodes verified)"
 done
 
-echo "=== [3/6] Verify Clean-Room TPHEAD Chainloader ==="
+echo "=== [3/7] Verify TPHEAD Chainloader ==="
 CHAIN="${OUT_DIR}/tphead-chainloader.bin"
 "${PACK_PY}" inspect --kind chainloader --image "${CHAIN}"
 python3 - <<PY
@@ -63,11 +63,11 @@ assert struct.unpack_from(">I", b, 0x1C)[0] == 0x80008000
 lz = struct.unpack_from(">I", b, 0x5C)[0]
 pad = b[0x200 + lz:]
 assert pad == b"\xff" * len(pad), "non-0xFF padding in chainloader"
-print(f"  [OK] clean-room chainloader padded cleanly with {len(pad)} B of 0xFF")
+print(f"  [OK] chainloader padded cleanly with {len(pad)} B of 0xFF")
 PY
 
-echo "=== [4/6] Verify Initramfs Ramboot Image ==="
-RAMBOOT="${OUT_DIR}/wdr5620-24.10-initramfs-ramboot.bin"
+echo "=== [4/7] Verify Initramfs Ramboot Image ==="
+RAMBOOT="${OUT_DIR}/wdr5620-${OPENWRT_VERSION}-initramfs-ramboot.bin"
 "${PACK_PY}" inspect --kind ramboot --image "${RAMBOOT}"
 python3 - <<PY
 from pathlib import Path
@@ -90,55 +90,69 @@ cpio_raw = lzma.decompress(ram[roff + 64 : roff + 64 + rsize])
 assert iend - istart == len(cpio_raw), f"initrd len mismatch: {iend - istart} != {len(cpio_raw)}"
 cpio_p = Path("${V_DIR}/p0.cpio")
 cpio_p.write_bytes(cpio_raw)
-listing = subprocess.check_output(["cpio", "-it"], stdin=cpio_p.open("rb"), stderr=subprocess.DEVNULL, text=True)
+lines = subprocess.check_output(["cpio", "-it"], stdin=cpio_p.open("rb"), stderr=subprocess.DEVNULL, text=True).splitlines()
 for need in [
     "init", "dev/console", "dev/null",
     "etc/board.d/03_tl-wdr5620-v4",
     "etc/sysctl.d/99-wdr5620-mem.conf",
     "etc/uci-defaults/99-wdr5620-boot-opt",
+    "usr/bin/wdr5620-update",
     "lib/firmware/mediatek/mt7663_n9_rebb.bin",
-    "lib/modules/6.6.73/mt7615e.ko",
-    "lib/modules/6.6.73/rt2800soc.ko",
-    "lib/modules/6.6.73/rtl8367b.ko",
     "sbin/swconfig", "www/cgi-bin/luci",
 ]:
-    assert need in listing.splitlines(), f"missing {need} in initrd cpio"
-print(f"  [OK] initrd phys=0x{istart:08x}..0x{iend:08x} ({len(cpio_raw)} B), critical files verified")
+    assert need in lines, f"missing {need} in initrd cpio"
+for mod in ["mt7615e.ko", "rt2800soc.ko", "rtl8367b.ko"]:
+    assert any(l.endswith("/" + mod) for l in lines), f"missing {mod} in initrd cpio"
+print(f"  [OK] initrd phys=0x{istart:08x}..0x{iend:08x} ({len(cpio_raw)} B), critical files & kmods verified")
 PY
 
-echo "=== [5/6] Verify 16 MiB Flash Payload ==="
-OPT2_16M="${OUT_DIR}/wdr5620-24.10-16m-opt2.bin"
+echo "=== [5/7] Verify 16 MiB Opt2, Sysupgrade Metadata, SHA256SUMS & manifest.json ==="
+OPT2_16M="${OUT_DIR}/wdr5620-${OPENWRT_VERSION}-16m-opt2.bin"
+SYSUP_16M="${OUT_DIR}/wdr5620-${OPENWRT_VERSION}-squashfs-sysupgrade.bin"
+FWTOOL_BIN="${IB_DIR}/staging_dir/host/bin/fwtool"
 "${PACK_PY}" inspect --kind opt2 --image "${OPT2_16M}"
+"${PACK_PY}" inspect --kind sysupgrade --image "${SYSUP_16M}" --fwtool-bin "${FWTOOL_BIN}"
 python3 - <<PY
 from pathlib import Path
-import struct, subprocess
+import json, struct, subprocess
+
 opt2 = Path("${OPT2_16M}").read_bytes()
 ksize = struct.unpack_from(">I", opt2, 0x8000 + 12)[0]
 sq_off = 0x8000 + 64 + ksize
 sq_p = Path("${V_DIR}/p2.squashfs")
 sq_p.write_bytes(opt2[sq_off:])
 unsquash = "${IB_DIR}/staging_dir/host/bin/unsquashfs4"
-lst = subprocess.check_output([unsquash, "-l", str(sq_p)], text=True)
+lst = subprocess.check_output([unsquash, "-l", str(sq_p)], text=True).splitlines()
 for need in [
     "etc/board.d/03_tl-wdr5620-v4",
     "etc/sysctl.d/99-wdr5620-mem.conf",
     "etc/uci-defaults/99-wdr5620-boot-opt",
+    "usr/bin/wdr5620-update",
     "lib/firmware/mediatek/mt7663_n9_rebb.bin",
-    "lib/modules/6.6.73/mt7615e.ko",
-    "lib/modules/6.6.73/rt2800soc.ko",
-    "lib/modules/6.6.73/rtl8367b.ko",
+    "mt7615e.ko", "rt2800soc.ko", "rtl8367b.ko",
     "sbin/swconfig", "www/cgi-bin/luci",
 ]:
-    assert any(line.endswith(need) for line in lst.splitlines()), f"missing {need} in 16M SquashFS"
-print("  [OK] 16M SquashFS contents verified")
-PY
+    assert any(line.endswith(need) for line in lst), f"missing {need} in 16M SquashFS"
 
-echo "=== [6/6] Verify Upstream OpenWrt Patch Clean Apply ==="
+manifest = json.loads((Path("${OUT_DIR}") / "manifest.json").read_text())
+assert manifest["device"] == "tplink,tl-wdr5620-v4-16m"
+assert manifest["openwrt_version"] == "${OPENWRT_VERSION}"
+print(f"  [OK] 16M SquashFS contents, fwtool metadata & manifest.json verified (kernel {manifest['kernel_version']})")
+PY
+(cd "${OUT_DIR}" && sha256sum -c SHA256SUMS)
+
+echo "=== [6/7] Verify Shell Syntax ==="
+for shf in "${REPO_ROOT}/scripts/"*.sh "${BOARD_DIR}/files/etc/board.d/03_tl-wdr5620-v4" "${BOARD_DIR}/files/etc/uci-defaults/99-wdr5620-boot-opt" "${BOARD_DIR}/files/usr/bin/wdr5620-update"; do
+	bash -n "${shf}" 2>/dev/null || sh -n "${shf}"
+done
+echo "  [OK] all scripts pass syntax check"
+
+echo "=== [7/7] Verify Upstream OpenWrt Patch Clean Apply ==="
 PATCH_CHK="${V_DIR}/patch_chk"
 for rf in target/linux/ramips/image/mt7620.mk target/linux/ramips/mt7620/base-files/etc/board.d/01_leds target/linux/ramips/mt7620/base-files/etc/board.d/02_network; do
 	mkdir -p "${PATCH_CHK}/$(dirname "${rf}")"
 	cp "${IB_DIR}/${rf}" "${PATCH_CHK}/${rf}"
 done
 mkdir -p "${PATCH_CHK}/target/linux/ramips/dts"
-patch -p1 --dry-run -d "${PATCH_CHK}" -i "${PATCH_FILE}"
+patch -p1 --fuzz=0 --dry-run -d "${PATCH_CHK}" -i "${PATCH_FILE}"
 echo "=== ALL VERIFICATION GATES PASSED ==="
